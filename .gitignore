@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual envs
+.venv/
+venv/
+
+# Runtime artifacts (per-user / per-session)
+user_settings.json
+logs/
+data/
+.moai/
+
+# MediaPipe model — auto-downloaded on first run (~5 MB)
+models/
+
+# User-supplied GIFs (large / licensing)
+assets/gifs/*
+!assets/gifs/.gitkeep
