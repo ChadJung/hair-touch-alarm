@@ -79,8 +79,9 @@ class TouchState:
     """현재 프레임에서 계산된 값들."""
     head_cx: Optional[float] = None
     head_cy: Optional[float] = None
-    head_radius: Optional[float] = None     # 정규화 좌표 기준 반경
-    left_dist: Optional[float] = None       # 왼손-머리중심 거리 / 머리반경
+    head_rx: Optional[float] = None         # 정규화 좌표 기준 가로 반경
+    head_ry: Optional[float] = None         # 정규화 좌표 기준 세로 반경
+    left_dist: Optional[float] = None       # 타원 정규화 거리 (1.0 = 경계)
     right_dist: Optional[float] = None
     is_bad: bool = False
     bad_since: Optional[float] = None
@@ -100,9 +101,11 @@ class HairTouchDetector:
         self.landmarker = PoseLandmarker.create_from_options(options)
         self.state = TouchState()
         self._t0 = time.monotonic()
+        self._last_ts_ms = -1
         # 런타임 조정 가능한 파라미터
         self.head_radius_ratio: float = config.HEAD_RADIUS_RATIO
         self.head_center_offset_ratio: float = config.HEAD_CENTER_OFFSET_RATIO
+        self.head_aspect_ratio: float = config.HEAD_ASPECT_RATIO
         self.sustained_bad_seconds: float = config.SUSTAINED_BAD_SECONDS
 
     def set_head_radius_ratio(self, value: float) -> None:
@@ -111,6 +114,10 @@ class HairTouchDetector:
     def set_head_center_offset_ratio(self, value: float) -> None:
         # 위로 너무 멀리 가도 의미 없으니 0..1.5 로 clamp
         self.head_center_offset_ratio = max(0.0, min(1.5, float(value)))
+
+    def set_head_aspect_ratio(self, value: float) -> None:
+        # 1.0 = 원, 3.0 = 가로로 3배 긴 타원. 0.5..5.0 으로 clamp.
+        self.head_aspect_ratio = max(0.5, min(5.0, float(value)))
 
     def set_sustained_bad_seconds(self, value: float) -> None:
         self.sustained_bad_seconds = max(0.1, float(value))
@@ -128,7 +135,7 @@ class HairTouchDetector:
     def _compute_geometry(self, lms) -> None:
         """랜드마크로부터 머리 중심/반경, 손-머리 거리를 계산해 state 갱신."""
         s = self.state
-        s.head_cx = s.head_cy = s.head_radius = None
+        s.head_cx = s.head_cy = s.head_rx = s.head_ry = None
         s.left_dist = s.right_dist = None
 
         try:
@@ -151,7 +158,9 @@ class HairTouchDetector:
         # 중심: 코에서 위쪽(작은 y)으로 어깨너비의 일정 비율만큼 이동 → 머리카락/정수리 영역
         s.head_cx = float(nose.x)
         s.head_cy = float(nose.y - shoulder_width * self.head_center_offset_ratio)
-        s.head_radius = float(shoulder_width * self.head_radius_ratio)
+        # 가로 반경 = shoulder_width * ratio, 세로 반경 = 가로 / aspect_ratio
+        s.head_rx = float(shoulder_width * self.head_radius_ratio)
+        s.head_ry = float(s.head_rx / max(0.1, self.head_aspect_ratio))
 
         # 각 손에서 손목 + 손가락 끝 3점 중 머리에 가장 가까운 점의 거리를 사용
         s.left_dist = self._closest_hand_dist(lms, LEFT_HAND_POINTS)
@@ -160,6 +169,10 @@ class HairTouchDetector:
     def _closest_hand_dist(self, lms, point_indices) -> Optional[float]:
         s = self.state
         best: Optional[float] = None
+        rx = s.head_rx
+        ry = s.head_ry
+        if rx is None or ry is None or rx <= 0 or ry <= 0:
+            return None
         for idx in point_indices:
             try:
                 lm = lms[idx]
@@ -167,8 +180,9 @@ class HairTouchDetector:
                 continue
             if not self._visible(lm, config.MIN_WRIST_VISIBILITY):
                 continue
-            d = float(np.hypot(lm.x - s.head_cx, lm.y - s.head_cy))
-            rel = d / s.head_radius
+            dx = (lm.x - s.head_cx) / rx
+            dy = (lm.y - s.head_cy) / ry
+            rel = float(np.hypot(dx, dy))   # 타원 정규화 거리 (1.0 = 경계)
             if best is None or rel < best:
                 best = rel
         return best
@@ -177,14 +191,16 @@ class HairTouchDetector:
         h, w = frame.shape[:2]
         s = self.state
 
-        # 머리 영역 원
-        if s.head_cx is not None and s.head_radius is not None:
+        # 머리 영역 타원
+        if s.head_cx is not None and s.head_rx is not None and s.head_ry is not None:
             cx = int(s.head_cx * w)
             cy = int(s.head_cy * h)
-            # 정규화 좌표를 픽셀로: 어깨너비는 x축 기준이므로 width 사용
-            r = int(s.head_radius * w)
+            # 정규화 좌표를 픽셀로: 어깨너비는 x축 기준이라 둘 다 width 로 환산
+            # (이렇게 해야 화면상 가로:세로 비율이 head_aspect_ratio 와 일치)
+            rx_px = max(1, int(s.head_rx * w))
+            ry_px = max(1, int(s.head_ry * w))
             color = (0, 0, 255) if s.is_bad else (0, 200, 0)
-            cv2.circle(frame, (cx, cy), r, color, 2, cv2.LINE_AA)
+            cv2.ellipse(frame, (cx, cy), (rx_px, ry_px), 0, 0, 360, color, 2, cv2.LINE_AA)
 
         # 랜드마크 + 골격
         if lms is not None:
@@ -221,6 +237,9 @@ class HairTouchDetector:
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         ts_ms = int((time.monotonic() - self._t0) * 1000)
+        if ts_ms <= self._last_ts_ms:
+            ts_ms = self._last_ts_ms + 1
+        self._last_ts_ms = ts_ms
         result = self.landmarker.detect_for_video(mp_image, ts_ms)
 
         annotated = frame_bgr.copy()
@@ -230,7 +249,8 @@ class HairTouchDetector:
             self._compute_geometry(lms)
         else:
             # 사람이 안 보이면 상태 초기화
-            self.state.head_cx = self.state.head_cy = self.state.head_radius = None
+            self.state.head_cx = self.state.head_cy = None
+            self.state.head_rx = self.state.head_ry = None
             self.state.left_dist = self.state.right_dist = None
 
         self._update_bad_state()
@@ -269,7 +289,7 @@ class HairTouchDetector:
         s = self.state
         h, w = frame.shape[:2]
 
-        if s.head_radius is None:
+        if s.head_rx is None:
             text = "No person detected"
             color = (0, 200, 255)
         else:
@@ -284,6 +304,7 @@ class HairTouchDetector:
             text = (
                 f"{status}  L={l_txt}  R={r_txt}  "
                 f"r={self.head_radius_ratio:.2f}  "
+                f"asp={self.head_aspect_ratio:.1f}  "
                 f"up={self.head_center_offset_ratio:.2f}  "
                 f"held={held}/{self.sustained_bad_seconds:.1f}s"
             )
